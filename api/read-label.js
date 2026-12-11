@@ -1,18 +1,16 @@
 // Vercel serverless function: reads photos of a packaged-food label with Google Gemini.
-// Needs the GEMINI_API_KEY environment variable. Optional: GEMINI_MODEL.
-const MODEL = process.env.GEMINI_MODEL || "gemini-3.7-flash";
-const NUM = { type: ["number", "null"] };
-const STR_LIST = { type: "array", items: { type: "string" } };
+// Env: GEMINI_API_KEY (required). GEMINI_MODEL (optional, tried first).
+// Open /api/read-label?check=1 to see whether the key is present and which models it can use.
+const BASE = "https://generativelanguage.googleapis.com/v1beta/";
+const PREFERRED = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"];
+const NUM = { type: ["number", "null"] }, LIST = { type: "array", items: { type: "string" } };
 const FIELDS = {
-  is_food_label: { type: "boolean" }, name: { type: "string" }, brand: { type: "string" },
-  pack_size: { type: "string" }, ingredients_text: { type: "string" },
-  contains: STR_LIST, may_contain: STR_LIST,
-  nutrition_basis: { type: "string", enum: ["per_100", "per_serving", "unknown"] },
-  serving_size_g: NUM, sugar_g: NUM, saturated_fat_g: NUM, sodium_mg: NUM, salt_g: NUM,
-  fibre_g: NUM, energy_kcal: NUM, unreadable: STR_LIST
+  is_food_label: { type: "boolean" }, name: { type: "string" }, brand: { type: "string" }, pack_size: { type: "string" },
+  ingredients_text: { type: "string" }, contains: LIST, may_contain: LIST,
+  nutrition_basis: { type: "string", enum: ["per_100", "per_serving", "unknown"] }, serving_size_g: NUM,
+  sugar_g: NUM, saturated_fat_g: NUM, sodium_mg: NUM, salt_g: NUM, fibre_g: NUM, energy_kcal: NUM, unreadable: LIST
 };
 const SCHEMA = { type: "object", properties: FIELDS, required: Object.keys(FIELDS) };
-
 const SYSTEM = `You read photos of packaged-food labels sold in India and return the printed facts as JSON.
 Rules:
 - Copy text exactly as printed. Do not translate, correct, summarise or infer.
@@ -23,63 +21,115 @@ Rules:
 - If the photos are not a food or drink label, set is_food_label to false.`;
 
 const hits = new Map();
-const limited = ip => { const now = Date.now(), a = (hits.get(ip) || []).filter(t => now - t < 3600e3); a.push(now); hits.set(ip, a); return a.length > 12; };
-const num = v => (typeof v === "number" && isFinite(v)) ? v : null;
+const limited = ip => { const n = Date.now(), a = (hits.get(ip) || []).filter(t => n - t < 3600e3); a.push(n); hits.set(ip, a); return a.length > 12; };
+const num = (v, lo, hi) => (typeof v === "number" && isFinite(v) && v >= lo && v <= hi) ? v : null;
+const txt = (v, n) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, n);
+const list = (a, n, m) => (Array.isArray(a) ? a : []).slice(0, n).map(x => txt(x, m)).filter(Boolean);
+let known = null, combo = 0;                       // remembered working model list / request format
 
-async function callGemini(parts, withSchema) {
-  const cfg = { responseMimeType: "application/json", temperature: 0 };
-  if (withSchema) cfg.responseJsonSchema = SCHEMA;
-  const r = await fetch("https://generativelanguage.googleapis.com/v1beta/models/" + MODEL + ":generateContent", {
-    method: "POST",
-    headers: { "x-goog-api-key": process.env.GEMINI_API_KEY, "Content-Type": "application/json" },
-    body: JSON.stringify({ systemInstruction: { parts: [{ text: SYSTEM }] }, contents: [{ role: "user", parts }], generationConfig: cfg })
-  });
-  return r;
+async function gem(path, key, body, ms) {
+  const ac = new AbortController(), t = setTimeout(() => ac.abort(), ms);
+  try {
+    return await fetch(BASE + path, { method: body ? "POST" : "GET", signal: ac.signal,
+      headers: { "x-goog-api-key": key, "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined });
+  } finally { clearTimeout(t); }
+}
+async function available(key) {
+  if (known) return known;
+  try {
+    const r = await gem("models?pageSize=200", key, null, 6000);
+    if (!r.ok) return null;
+    const d = await r.json();
+    known = (d.models || []).filter(m => (m.supportedGenerationMethods || []).includes("generateContent")).map(m => String(m.name).replace(/^models\//, ""));
+    return known;
+  } catch (e) { return null; }
+}
+function pick(avail) {
+  let c = avail ? PREFERRED.filter(m => avail.includes(m)) : PREFERRED.slice();
+  if (avail && !c.length) c = avail.filter(m => /flash/.test(m) && !/image|tts|live|embed|audio|robot|omni|thinking|preview/.test(m)).sort().reverse();
+  const env = process.env.GEMINI_MODEL;
+  if (env) c = [env].concat(c.filter(m => m !== env));
+  return c.slice(0, 3);
+}
+function cfg(mode) {
+  if (mode === 0) return { temperature: 0, responseFormat: { text: { mimeType: "APPLICATION_JSON", schema: SCHEMA } } };
+  if (mode === 1) return { temperature: 0, responseMimeType: "application/json", responseJsonSchema: SCHEMA };
+  return { temperature: 0, responseMimeType: "application/json" };
+}
+function parse(d) {
+  const parts = (((d.candidates || [])[0] || {}).content || {}).parts || [];
+  let t = parts.filter(p => p.text && !p.thought).map(p => p.text).join("").trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
+  try { return JSON.parse(t); } catch (e) {}
+  const a = t.indexOf("{"), b = t.lastIndexOf("}");
+  if (a >= 0 && b > a) { try { return JSON.parse(t.slice(a, b + 1)); } catch (e) {} }
+  return null;
+}
+function clean(j) {
+  const un = list(j.unreadable, 12, 80);
+  let qty = null, unit = "g";
+  const m = String(j.pack_size || "").match(/([\d.,]+)\s*(kg|g|ml|l)\b/i);
+  if (m) { qty = parseFloat(m[1].replace(",", ".")); unit = m[2].toLowerCase(); if (unit === "kg") { qty *= 1000; unit = "g"; } else if (unit === "l") { qty *= 1000; unit = "ml"; } }
+  if (!(qty > 0 && qty <= 50000)) qty = null;
+  let f = 1, converted = false;
+  if (j.nutrition_basis === "per_serving") {
+    const s = num(j.serving_size_g, 0.1, 5000);
+    if (s) { f = 100 / s; converted = true; } else { f = null; un.push("nutrition per 100 g (label shows per serving only)"); }
+  } else if (j.nutrition_basis !== "per_100") { f = null; un.push("nutrition basis unclear"); }
+  const sc = (v, hi) => { const x = num(v, 0, 1e5); if (f === null || x === null) return null; const y = Math.round(x * f * 10) / 10; return y <= hi ? y : null; };
+  let sod = sc(j.sodium_mg, 40000);
+  const saltRaw = (f === null || num(j.salt_g, 0, 100) === null) ? null : num(j.salt_g, 0, 100) * f;
+  if (sod === null && saltRaw !== null && saltRaw <= 100) sod = Math.round(saltRaw / 2.5 * 1000);
+  const per = { sugar: sc(j.sugar_g, 100), sat: sc(j.saturated_fat_g, 100), sod, fib: sc(j.fibre_g, 100), kcal: sc(j.energy_kcal, 950) };
+  for (const k of ["sugar", "sat", "fib"]) if (num(j[{ sugar: "sugar_g", sat: "saturated_fat_g", fib: "fibre_g" }[k]], 0, 1e5) !== null && per[k] === null && f !== null) un.push(k + " (value looked wrong)");
+  return { name: txt(j.name, 120), brand: txt(j.brand, 80), quantity: txt(j.pack_size, 40), qty, unit,
+    ingredients: txt(j.ingredients_text, 4000), allergens: list(j.contains, 20, 40), traces: list(j.may_contain, 20, 40), per, unreadable: un, converted };
 }
 
 module.exports = async (req, res) => {
+  const key = process.env.GEMINI_API_KEY;
+  if (req.method === "GET") {
+    const out = { ok: true, key: !!key, configuredModel: process.env.GEMINI_MODEL || null };
+    if (key) { const a = await available(key); out.modelsListed = !!a; out.tryOrder = pick(a); }
+    return res.status(200).json(out);
+  }
   if (req.method !== "POST") return res.status(405).json({ ok: false, error: "post_only" });
-  if (!process.env.GEMINI_API_KEY) return res.status(501).json({ ok: false, error: "no_key" });
-  const ip = String((req.headers && (req.headers["x-forwarded-for"] || "")) || "").split(",")[0] || "x";
+  if (!key) return res.status(501).json({ ok: false, error: "no_key" });
+  const ip = String((req.headers && req.headers["x-forwarded-for"]) || "x").split(",")[0].trim();
   if (limited(ip)) return res.status(429).json({ ok: false, error: "slow_down" });
 
   let body = req.body; if (typeof body === "string") { try { body = JSON.parse(body); } catch (e) { body = null; } }
   const imgs = body && Array.isArray(body.images) ? body.images : [];
-  const ok = imgs.length >= 1 && imgs.length <= 3 && imgs.every(i => i && /^image\/(jpeg|png|webp)$/.test(i.mime) && typeof i.data === "string" && i.data.length < 2.5e6);
+  const ok = imgs.length >= 1 && imgs.length <= 3 && imgs.every(i => i && /^image\/(jpeg|png|webp)$/.test(i.mime) && typeof i.data === "string" && /^[A-Za-z0-9+/=]+$/.test(i.data.slice(0, 200)) && i.data.length < 2.5e6);
   if (!ok || imgs.reduce((n, i) => n + i.data.length, 0) > 4e6) return res.status(400).json({ ok: false, error: "bad_images" });
 
   const parts = imgs.map(i => ({ inline_data: { mime_type: i.mime, data: i.data } }));
-  parts.push({ text: "Read these label photos and return the JSON." });
+  const deadline = Date.now() + 26000, tried = [];
   try {
-    let r = await callGemini(parts, true);
-    if (r.status === 400) r = await callGemini(parts.concat([{ text: "Return only JSON with keys: " + Object.keys(FIELDS).join(", ") + "." }]), false);
-    if (r.status === 429) return res.status(429).json({ ok: false, error: "quota" });
-    if (!r.ok) return res.status(502).json({ ok: false, error: "upstream", status: r.status });
-    const d = await r.json();
-    const txt = (((d.candidates || [])[0] || {}).content || {}).parts || [];
-    const raw = txt.filter(p => p.text && !p.thought).map(p => p.text).join("").replace(/^```(?:json)?|```$/g, "").trim();
-    let j; try { j = JSON.parse(raw); } catch (e) { return res.status(502).json({ ok: false, error: "unparseable" }); }
-    if (!j.is_food_label) return res.status(422).json({ ok: false, error: "not_label" });
-
-    const un = Array.isArray(j.unreadable) ? j.unreadable.slice(0, 12).map(String) : [];
-    let qty = null, unit = "g";
-    const m = String(j.pack_size || "").match(/([\d.,]+)\s*(kg|g|ml|l)\b/i);
-    if (m) { qty = parseFloat(m[1].replace(",", ".")); unit = m[2].toLowerCase(); if (unit === "kg") { qty *= 1000; unit = "g"; } else if (unit === "l") { qty *= 1000; unit = "ml"; } }
-    let f = 1, converted = false;
-    if (j.nutrition_basis === "per_serving") {
-      if (num(j.serving_size_g) > 0) { f = 100 / j.serving_size_g; converted = true; }
-      else { f = null; un.push("nutrition per 100 g (label shows per serving only)"); }
-    } else if (j.nutrition_basis !== "per_100") { f = null; un.push("nutrition basis unclear"); }
-    const sc = v => (f === null || num(v) === null) ? null : Math.round(v * f * 10) / 10;
-    let sod = sc(j.sodium_mg); if (sod === null && sc(j.salt_g) !== null) sod = Math.round(sc(j.salt_g) / 2.5 * 1000);
-    return res.status(200).json({ ok: true, product: {
-      name: String(j.name || ""), brand: String(j.brand || ""), quantity: String(j.pack_size || ""),
-      qty: qty && qty > 0 ? qty : null, unit, ingredients: String(j.ingredients_text || "").trim(),
-      allergens: (j.contains || []).map(String), traces: (j.may_contain || []).map(String),
-      per: { sugar: sc(j.sugar_g), sat: sc(j.saturated_fat_g), sod, fib: sc(j.fibre_g), kcal: sc(j.energy_kcal) },
-      unreadable: un, converted
-    } });
+    const models = pick(await available(key));
+    for (const model of models) {
+      for (let mode = combo; mode < 3; mode++) {
+        const left = deadline - Date.now(); if (left < 3000) return res.status(504).json({ ok: false, error: "timeout", detail: tried.join("; ") });
+        const p = mode === 2 ? parts.concat([{ text: "Return only JSON with keys: " + Object.keys(FIELDS).join(", ") + "." }]) : parts.concat([{ text: "Read these label photos and return the JSON." }]);
+        const r = await gem("models/" + model + ":generateContent", key, { systemInstruction: { parts: [{ text: SYSTEM }] }, contents: [{ role: "user", parts: p }], generationConfig: cfg(mode) }, Math.min(left, 22000));
+        if (r.ok) {
+          const j = parse(await r.json());
+          if (!j) { tried.push(model + ":unparseable"); break; }
+          combo = mode;
+          if (!j.is_food_label) return res.status(422).json({ ok: false, error: "not_label" });
+          return res.status(200).json({ ok: true, model, product: clean(j) });
+        }
+        let msg = ""; try { const e = await r.json(); msg = (e.error && e.error.message) || ""; } catch (e) {}
+        msg = msg.split(key).join("***").slice(0, 120);
+        tried.push(model + ":" + r.status + (msg ? " " + msg : ""));
+        if (r.status === 400 && /api key/i.test(msg)) return res.status(502).json({ ok: false, error: "bad_key", detail: "The Gemini key was rejected." });
+        if (r.status === 400) continue;      // try the next request format
+        break;                                // 404 / 429 / 403 / 5xx: try the next model
+      }
+    }
+    const quota = tried.some(t => /:429/.test(t));
+    return res.status(quota ? 429 : 502).json({ ok: false, error: quota ? "quota" : "upstream", detail: tried.join("; ").slice(0, 400) });
   } catch (e) {
-    return res.status(502).json({ ok: false, error: "upstream" });
+    if (e && e.name === "AbortError") return res.status(504).json({ ok: false, error: "timeout", detail: tried.join("; ") });
+    return res.status(502).json({ ok: false, error: "upstream", detail: String(e && e.message || e).slice(0, 120) });
   }
 };
