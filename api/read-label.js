@@ -25,7 +25,7 @@ const limited = ip => { const n = Date.now(), a = (hits.get(ip) || []).filter(t 
 const num = (v, lo, hi) => (typeof v === "number" && isFinite(v) && v >= lo && v <= hi) ? v : null;
 const txt = (v, n) => String(v == null ? "" : v).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, n);
 const list = (a, n, m) => (Array.isArray(a) ? a : []).slice(0, n).map(x => txt(x, m)).filter(Boolean);
-let known = null, combo = 0;                       // remembered working model list / request format
+let known = null, combo = 0, thinkOK = true;                       // remembered working model list / request format
 
 async function gem(path, key, body, ms) {
   const ac = new AbortController(), t = setTimeout(() => ac.abort(), ms);
@@ -51,10 +51,18 @@ function pick(avail) {
   if (env) c = [env].concat(c.filter(m => m !== env));
   return c.slice(0, 3);
 }
-function cfg(mode) {
-  if (mode === 0) return { temperature: 0, responseFormat: { text: { mimeType: "APPLICATION_JSON", schema: SCHEMA } } };
-  if (mode === 1) return { temperature: 0, responseMimeType: "application/json", responseJsonSchema: SCHEMA };
-  return { temperature: 0, responseMimeType: "application/json" };
+function think(model) {
+  if (!thinkOK) return null;
+  if (/gemini-3/.test(model)) return { thinkingLevel: "low" };
+  if (/2\.5-flash/.test(model) && !/lite/.test(model)) return { thinkingBudget: 0 };
+  return null;
+}
+function cfg(mode, model) {
+  const c = mode === 0 ? { temperature: 0, responseFormat: { text: { mimeType: "APPLICATION_JSON", schema: SCHEMA } } }
+    : mode === 1 ? { temperature: 0, responseMimeType: "application/json", responseJsonSchema: SCHEMA }
+    : { temperature: 0, responseMimeType: "application/json" };
+  const t = think(model); if (t) c.thinkingConfig = t;
+  return c;
 }
 function parse(d) {
   const parts = (((d.candidates || [])[0] || {}).content || {}).parts || [];
@@ -89,7 +97,19 @@ module.exports = async (req, res) => {
   const key = process.env.GEMINI_API_KEY;
   if (req.method === "GET") {
     const out = { ok: true, key: !!key, configuredModel: process.env.GEMINI_MODEL || null };
-    if (key) { const a = await available(key); out.modelsListed = !!a; out.tryOrder = pick(a); }
+    if (key) {
+      const a = await available(key); out.modelsListed = !!a; out.tryOrder = pick(a);
+      if (req.query && req.query.ping) {            // tiny text-only call, with and without the thinking limit
+        const m = out.tryOrder[0]; out.ping = [];
+        for (const withThink of [true, false]) {
+          const g = { temperature: 0 }; const th = think(m); if (withThink && th) g.thinkingConfig = th;
+          const t0 = Date.now(); let st = "error";
+          try { const r = await gem("models/" + m + ":generateContent", key, { contents: [{ role: "user", parts: [{ text: "Reply with the single word OK." }] }], generationConfig: g }, 9000); st = r.status; }
+          catch (e) { st = e && e.name === "AbortError" ? "timeout (9s)" : "network error"; }
+          out.ping.push({ model: m, thinkingLimited: withThink && !!th, status: st, ms: Date.now() - t0 });
+        }
+      }
+    }
     return res.status(200).json(out);
   }
   if (req.method !== "POST") return res.status(405).json({ ok: false, error: "post_only" });
@@ -110,17 +130,19 @@ module.exports = async (req, res) => {
       for (let mode = combo; mode < 3; mode++) {
         const left = deadline - Date.now(); if (left < 3000) return res.status(504).json({ ok: false, error: "timeout", detail: tried.join("; ") });
         const p = mode === 2 ? parts.concat([{ text: "Return only JSON with keys: " + Object.keys(FIELDS).join(", ") + "." }]) : parts.concat([{ text: "Read these label photos and return the JSON." }]);
-        const r = await gem("models/" + model + ":generateContent", key, { systemInstruction: { parts: [{ text: SYSTEM }] }, contents: [{ role: "user", parts: p }], generationConfig: cfg(mode) }, Math.min(left, 22000));
+        const t0 = Date.now();
+        const r = await gem("models/" + model + ":generateContent", key, { systemInstruction: { parts: [{ text: SYSTEM }] }, contents: [{ role: "user", parts: p }], generationConfig: cfg(mode, model) }, Math.min(left, 22000));
         if (r.ok) {
           const j = parse(await r.json());
           if (!j) { tried.push(model + ":unparseable"); break; }
           combo = mode;
           if (!j.is_food_label) return res.status(422).json({ ok: false, error: "not_label" });
-          return res.status(200).json({ ok: true, model, product: clean(j) });
+          return res.status(200).json({ ok: true, model, ms: Date.now() - t0, product: clean(j) });
         }
         let msg = ""; try { const e = await r.json(); msg = (e.error && e.error.message) || ""; } catch (e) {}
         msg = msg.split(key).join("***").slice(0, 120);
-        tried.push(model + ":" + r.status + (msg ? " " + msg : ""));
+        tried.push(model + ":" + r.status + " " + (Date.now() - t0) + "ms" + (msg ? " " + msg : ""));
+        if (r.status === 400 && /think/i.test(msg) && thinkOK) { thinkOK = false; mode--; continue; }
         if (r.status === 400 && /api key/i.test(msg)) return res.status(502).json({ ok: false, error: "bad_key", detail: "The Gemini key was rejected." });
         if (r.status === 400) continue;      // try the next request format
         break;                                // 404 / 429 / 403 / 5xx: try the next model
