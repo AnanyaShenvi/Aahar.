@@ -1,0 +1,24 @@
+name: Update India product data
+# Rebuilds data/india.json.gz from the Open Food Facts export once a month, or when you click "Run workflow".
+on:
+  workflow_dispatch: {}
+  schedule:
+    - cron: "0 3 1 * *"
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: node scripts/build-india.js
+      - name: Commit the new data
+        run: |
+          git config user.name "aahar-data-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/india.json.gz
+          git diff --cached --quiet && echo "No change" || (git commit -m "Update India product data" && git push)
