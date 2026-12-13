@@ -1,1 +1,5 @@
-{ "functions": { "api/read-label.js": { "maxDuration": 30 } } }
+{ "functions": {
+  "api/read-label.js": { "maxDuration": 30 },
+  "api/product.js": { "includeFiles": "data/**" },
+  "api/similar.js": { "includeFiles": "data/**" }
+} }
